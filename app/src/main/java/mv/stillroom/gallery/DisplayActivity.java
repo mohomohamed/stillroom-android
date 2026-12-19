@@ -46,11 +46,15 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -89,7 +93,7 @@ public final class DisplayActivity extends Activity {
 
     private final ContentObserver mediaObserver = new ContentObserver(handler) {
         @Override public void onChange(boolean selfChange) {
-            if (player == null && driveKey() != null) queueIndex();
+            if (player == null && (driveKey() != null || folderPath() != null)) queueIndex();
         }
     };
 
@@ -107,6 +111,7 @@ public final class DisplayActivity extends Activity {
     private boolean playbackError;
     private boolean autoStartPending;
     private boolean resumeOnReconnect;
+    private boolean pendingChooseSource;
     private int scanVersion;
     private int previewVersion;
     private int setupScrollY;
@@ -236,8 +241,13 @@ public final class DisplayActivity extends Activity {
         return value == null ? null : Uri.parse(value);
     }
 
+    private String folderPath() {
+        return preferences.getString("folderPath", null);
+    }
+
     private String sourceDriveKey() {
         if (driveKey() != null) return driveKey();
+        if (folderPath() != null) return preferences.getString("folderDrive", null);
         Uri folder = folderUri();
         if (folder == null || !"com.android.externalstorage.documents".equals(folder.getAuthority())) return null;
         String document = DocumentsContract.getTreeDocumentId(folder);
@@ -253,6 +263,214 @@ public final class DisplayActivity extends Activity {
     }
 
     private void chooseSource() {
+        if (!hasMediaAccess()) {
+            pendingChooseSource = true;
+            askMediaAccess();
+            return;
+        }
+        boolean photos = photosAllowed() || hasPartialMediaAccess();
+        boolean videos = videosAllowed() || hasPartialMediaAccess();
+        work.submit(() -> {
+            List<DisplayStorage.Root> roots = storage.storageRoots();
+            List<DisplayStorage.FolderOption> folders = storage.mediaFolders(photos, videos);
+            handler.post(() -> {
+                if (isDestroyed() || player != null) return;
+                showFolderChooser(roots, folders);
+            });
+        });
+    }
+
+    private void showFolderChooser(List<DisplayStorage.Root> roots, List<DisplayStorage.FolderOption> folders) {
+        LinearLayout container = column();
+        container.setBackgroundColor(PANEL);
+        container.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = column();
+        scroll.addView(list, new ScrollView.LayoutParams(-1, -2));
+        container.addView(scroll, new LinearLayout.LayoutParams(-1, dp(340)));
+
+        final AlertDialog[] holder = new AlertDialog[1];
+        if (!folders.isEmpty()) {
+            TextView section = text("Detected media folders", 13, MUTED);
+            section.setPadding(dp(4), dp(4), dp(4), dp(8));
+            list.addView(section);
+            for (DisplayStorage.FolderOption option : folders) {
+                LinearLayout item = chooserRow(option.name, option.subtitle, option.driveKey != null, () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    useFolderPath(option.dir, option.name, option.driveKey);
+                });
+                list.addView(item);
+            }
+        }
+
+        if (!roots.isEmpty()) {
+            TextView section = text("Browse storage", 13, MUTED);
+            section.setPadding(dp(4), dp(folders.isEmpty() ? 4 : 12), dp(4), dp(8));
+            list.addView(section);
+            for (DisplayStorage.Root rootItem : roots) {
+                String sub = rootItem.driveKey != null ? "Removable drive" : "Device storage";
+                LinearLayout item = chooserRow("Browse " + rootItem.label, sub, rootItem.driveKey != null, () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    browseDirectory(rootItem.dir, rootItem.dir, rootItem.label, rootItem.driveKey);
+                });
+                list.addView(item);
+            }
+        }
+
+        if (folders.isEmpty() && roots.isEmpty()) {
+            TextView empty = text("No storage locations available.", 15, MUTED);
+            empty.setPadding(dp(4), dp(12), dp(4), dp(12));
+            list.addView(empty);
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Choose ad folder")
+                .setView(container)
+                .setNeutralButton("System picker…", (d, which) -> openSystemPicker())
+                .setNegativeButton("Cancel", null)
+                .create();
+        holder[0] = dialog;
+        dialog.show();
+    }
+
+    private void browseDirectory(File startDir, File rootDir, String rootLabel, String driveKey) {
+        LinearLayout container = column();
+        container.setBackgroundColor(PANEL);
+        container.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        TextView pathView = text(rootLabel, 14, TEXT);
+        pathView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        pathView.setPadding(dp(4), dp(4), dp(4), dp(2));
+        container.addView(pathView);
+
+        TextView countView = text("Scanning…", 13, ACCENT);
+        countView.setPadding(dp(4), 0, dp(4), dp(10));
+        container.addView(countView);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = column();
+        scroll.addView(list, new ScrollView.LayoutParams(-1, -2));
+        container.addView(scroll, new LinearLayout.LayoutParams(-1, dp(300)));
+
+        final File[] currentDir = {startDir};
+        final AlertDialog[] holder = new AlertDialog[1];
+        final Runnable[] refresh = new Runnable[1];
+
+        refresh[0] = () -> {
+            File dir = currentDir[0];
+            String label = relativeLabel(dir, rootDir, rootLabel);
+            pathView.setText(label);
+            countView.setText("Scanning…");
+            list.removeAllViews();
+
+            if (!dir.equals(rootDir) && dir.getParentFile() != null) {
+                list.addView(chooserRow("↑  Up one folder", dir.getParentFile().getName(), false, () -> {
+                    currentDir[0] = dir.getParentFile();
+                    refresh[0].run();
+                }));
+            }
+
+            File[] children = dir.listFiles();
+            List<File> subdirs = new ArrayList<>();
+            if (children != null) {
+                for (File child : children) {
+                    if (!child.isDirectory()) continue;
+                    String name = child.getName();
+                    if (name.startsWith(".")) continue;
+                    if (dir.equals(rootDir) && "Android".equals(name)) continue;
+                    subdirs.add(child);
+                }
+            }
+            subdirs.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
+            if (subdirs.isEmpty()) {
+                TextView empty = text("No subfolders here.", 14, MUTED);
+                empty.setPadding(dp(4), dp(10), dp(4), dp(10));
+                list.addView(empty);
+            } else {
+                for (File sub : subdirs) {
+                    list.addView(chooserRow(sub.getName(), "Folder", false, () -> {
+                        currentDir[0] = sub;
+                        refresh[0].run();
+                    }));
+                }
+            }
+            scroll.scrollTo(0, 0);
+
+            work.submit(() -> {
+                int[] counts = DisplaySource.countDirectoryMedia(dir);
+                if (counts[0] + counts[1] == 0) {
+                    List<DisplaySource.Clip> indexed = storage.indexedFolderClips(dir,
+                            photosAllowed() || hasPartialMediaAccess(),
+                            videosAllowed() || hasPartialMediaAccess());
+                    for (DisplaySource.Clip c : indexed) {
+                        if (c.video) counts[1]++;
+                        else counts[0]++;
+                    }
+                }
+                handler.post(() -> {
+                    if (isDestroyed() || holder[0] == null || !holder[0].isShowing() || !dir.equals(currentDir[0])) {
+                        return;
+                    }
+                    int total = counts[0] + counts[1];
+                    countView.setText(total == 0 ? "No photos or videos here yet"
+                            : counts[0] + (counts[0] == 1 ? " photo" : " photos") + " · "
+                                    + counts[1] + (counts[1] == 1 ? " video" : " videos") + " inside");
+                });
+            });
+        };
+
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Browse " + rootLabel)
+                .setView(container)
+                .setPositiveButton("Use this folder", (d, which) -> {
+                    File dir = currentDir[0];
+                    String name = dir.equals(rootDir) ? rootLabel : dir.getName();
+                    useFolderPath(dir, name, driveKey);
+                })
+                .setNeutralButton("Back", (d, which) -> chooseSource())
+                .setNegativeButton("Cancel", null)
+                .create();
+        holder[0] = dialog;
+        refresh[0].run();
+        dialog.show();
+    }
+
+    private LinearLayout chooserRow(String titleText, String subtitleText, boolean accentSubtitle, Runnable action) {
+        LinearLayout item = column();
+        item.setFocusable(true);
+        item.setClickable(true);
+        item.setBackground(interactive(BASE, 12));
+        item.setPadding(dp(14), dp(11), dp(14), dp(11));
+        item.setMinimumHeight(dp(54));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(8);
+        item.setLayoutParams(params);
+
+        TextView title = text(titleText, 16, TEXT);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        item.addView(title);
+
+        if (subtitleText != null && !subtitleText.isEmpty()) {
+            TextView sub = text(subtitleText, 13, accentSubtitle ? ACCENT : MUTED);
+            sub.setPadding(0, dp(3), 0, 0);
+            item.addView(sub);
+        }
+        item.setOnClickListener(v -> action.run());
+        return item;
+    }
+
+    private static String relativeLabel(File dir, File rootDir, String rootLabel) {
+        String rootPath = rootDir.getAbsolutePath();
+        String dirPath = dir.getAbsolutePath();
+        if (dirPath.equals(rootPath)) return rootLabel;
+        if (dirPath.startsWith(rootPath + File.separator)) {
+            return rootLabel + " / " + dirPath.substring(rootPath.length() + 1).replace(File.separatorChar, ' ').replace(" ", " / ");
+        }
+        return dir.getName().isEmpty() ? rootLabel : dir.getName();
+    }
+
+    private void openSystemPicker() {
         List<StorageVolume> drives = storage.mountedDrives();
         if (drives.isEmpty()) {
             openFolderPicker(null);
@@ -263,7 +481,7 @@ public final class DisplayActivity extends Activity {
             choices.add("Ad folder on " + drive.getDescription(this));
         }
         choices.add("Browse device folders");
-        new AlertDialog.Builder(this).setTitle("Choose ad folder")
+        new AlertDialog.Builder(this).setTitle("System picker")
                 .setItems(choices.toArray(new String[0]), (dialog, which) -> {
                     openFolderPicker(which < drives.size() ? drives.get(which) : null);
                 })
@@ -320,8 +538,8 @@ public final class DisplayActivity extends Activity {
             return;
         }
         releaseOldFolder(uri);
-        preferences.edit().putString("folder", uri.toString()).remove("drive")
-                .remove("driveName").remove("folderName").apply();
+        preferences.edit().putString("folder", uri.toString()).remove("folderPath").remove("folderDrive")
+                .remove("drive").remove("driveName").remove("folderName").remove("excluded").apply();
         playlist.clear();
         folderName = null;
         previewUri = null;
@@ -341,6 +559,26 @@ public final class DisplayActivity extends Activity {
         }
     }
 
+    private void useFolderPath(File dir, String displayName, String removableDriveKey) {
+        if (dir == null || !dir.isDirectory()) {
+            notifyUser("This folder is no longer available.");
+            return;
+        }
+        releaseOldFolder(null);
+        SharedPreferences.Editor editor = preferences.edit().remove("folder").remove("drive").remove("driveName")
+                .remove("excluded").putString("folderPath", dir.getAbsolutePath()).putString("folderName", displayName);
+        if (removableDriveKey != null) editor.putString("folderDrive", removableDriveKey);
+        else editor.remove("folderDrive");
+        editor.apply();
+        playlist.clear();
+        folderName = displayName;
+        previewUri = null;
+        previewBitmap = null;
+        autoStartPending = false;
+        resumeOnReconnect = false;
+        reloadSource();
+    }
+
     private void useDrive(StorageVolume drive) {
         if (storage.find(storage.key(drive)) == null) {
             notifyUser("Reconnect the drive and tap Refresh.");
@@ -348,8 +586,8 @@ public final class DisplayActivity extends Activity {
             return;
         }
         releaseOldFolder(null);
-        preferences.edit().remove("folder").remove("folderName").putString("drive", storage.key(drive))
-                .putString("driveName", drive.getDescription(this)).apply();
+        preferences.edit().remove("folder").remove("folderPath").remove("folderDrive").remove("folderName")
+                .remove("excluded").putString("drive", storage.key(drive)).putString("driveName", drive.getDescription(this)).apply();
         playlist.clear();
         folderName = null;
         previewUri = null;
@@ -406,12 +644,21 @@ public final class DisplayActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] result) {
         super.onRequestPermissionsResult(requestCode, permissions, result);
-        if (requestCode == READ_MEDIA) reloadSource();
+        if (requestCode == READ_MEDIA) {
+            if (pendingChooseSource && hasMediaAccess()) {
+                pendingChooseSource = false;
+                chooseSource();
+                return;
+            }
+            pendingChooseSource = false;
+            reloadSource();
+        }
     }
 
     private void reloadSource() {
         if (player != null || isDestroyed()) return;
         Uri uri = folderUri();
+        String path = folderPath();
         String key = driveKey();
         StorageVolume drive = storage.find(key);
         boolean photos = photosAllowed();
@@ -421,7 +668,13 @@ public final class DisplayActivity extends Activity {
         if (indexing != null) indexing.cancel(true);
         sourceError = false;
         playbackError = false;
-        if (uri == null && (drive == null || (!photos && !videos && !partial))) {
+        if (uri == null && path == null && (drive == null || (!photos && !videos && !partial))) {
+            playlist.clear();
+            loading = false;
+            showSetup();
+            return;
+        }
+        if (path != null && !photos && !videos && !partial) {
             playlist.clear();
             loading = false;
             showSetup();
@@ -439,6 +692,18 @@ public final class DisplayActivity extends Activity {
                 if (uri != null) {
                     name = DisplaySource.folderName(getContentResolver(), uri);
                     clips = DisplaySource.readFolder(getContentResolver(), uri);
+                } else if (path != null) {
+                    File dir = new File(path);
+                    name = preferences.getString("folderName", dir.getName().isEmpty() ? "Selected folder" : dir.getName());
+                    if (!dir.isDirectory()) {
+                        String sdKey = preferences.getString("folderDrive", null);
+                        if (sdKey == null || storage.find(sdKey) != null) failed = true;
+                    } else {
+                        clips = DisplaySource.readDirectory(dir);
+                        if (clips.isEmpty()) {
+                            clips = storage.indexedFolderClips(dir, photos || partial, videos || partial);
+                        }
+                    }
                 } else {
                     clips = storage.indexedClips(drive, photos || partial, videos || partial);
                 }
@@ -460,7 +725,9 @@ public final class DisplayActivity extends Activity {
                 if ((autoStartPending || resumeOnReconnect) && !playlist.isEmpty() && active) {
                     autoStartPending = false;
                     resumeOnReconnect = false;
-                    startPlayback(playbackOrder(), shuffleEnabled());
+                    List<DisplaySource.Clip> chosen = selectedClips(playbackOrder());
+                    if (!chosen.isEmpty()) startPlayback(chosen, shuffleEnabled());
+                    else showSetup();
                 } else {
                     showSetup();
                 }
@@ -479,6 +746,24 @@ public final class DisplayActivity extends Activity {
 
     private boolean shuffleEnabled() {
         return preferences.getInt("order", 0) == 2;
+    }
+
+    private Set<String> excludedKeys() {
+        return new HashSet<>(preferences.getStringSet("excluded", Collections.emptySet()));
+    }
+
+    private void saveExcluded(Set<String> excluded) {
+        preferences.edit().putStringSet("excluded", new HashSet<>(excluded)).apply();
+    }
+
+    private List<DisplaySource.Clip> selectedClips(List<DisplaySource.Clip> source) {
+        Set<String> excluded = excludedKeys();
+        if (excluded.isEmpty()) return source;
+        List<DisplaySource.Clip> selected = new ArrayList<>();
+        for (DisplaySource.Clip clip : source) {
+            if (!excluded.contains(clip.uri.toString())) selected.add(clip);
+        }
+        return selected;
     }
 
     private List<DisplaySource.Clip> playbackOrder() {
@@ -598,7 +883,11 @@ public final class DisplayActivity extends Activity {
         monitor.setImageResource(R.drawable.display_monitor);
         preview.addView(monitor, new FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER));
         List<StorageVolume> drives = storage.mountedDrives();
-        if (!playlist.isEmpty() && !playlist.get(0).video) loadPreview(playlist.get(0), photo, monitor);
+        List<DisplaySource.Clip> activeClips = selectedClips(playlist);
+        DisplaySource.Clip previewClip = activeClips.isEmpty()
+                ? (playlist.isEmpty() ? null : playlist.get(0))
+                : activeClips.get(0);
+        if (previewClip != null && !previewClip.video) loadPreview(previewClip, photo, monitor);
         panel.addView(preview, new LinearLayout.LayoutParams(-1, dp(wide ? 176 : 144)));
 
         LinearLayout info = column();
@@ -623,7 +912,8 @@ public final class DisplayActivity extends Activity {
         panel.addView(info);
 
         boolean canReview = !playlist.isEmpty() && !loading;
-        boolean accessNeeded = driveKey() != null && storage.find(driveKey()) != null && !hasMediaAccess();
+        boolean accessNeeded = (driveKey() != null && storage.find(driveKey()) != null && !hasMediaAccess())
+                || (folderPath() != null && !hasMediaAccess());
         if (canReview || accessNeeded) {
             TextView action = canReview ? button("Review & start", true, this::reviewPlaylist)
                     : button("Allow media access", true, this::askMediaAccess);
@@ -653,7 +943,9 @@ public final class DisplayActivity extends Activity {
 
     private String sourceName() {
         if (driveKey() != null) return preferences.getString("driveName", "Removable storage");
-        if (folderUri() != null) return folderName != null ? folderName : preferences.getString("folderName", "Selected folder");
+        if (folderPath() != null || folderUri() != null) {
+            return folderName != null ? folderName : preferences.getString("folderName", "Selected folder");
+        }
         return "No media source";
     }
 
@@ -663,9 +955,13 @@ public final class DisplayActivity extends Activity {
         if (sourceDrive != null && playlist.isEmpty() && storage.find(sourceDrive) == null) {
             return "Reconnect the selected drive, then tap Refresh.";
         }
-        if (driveKey() != null && !hasMediaAccess()) return "Stillroom needs access to the photos and videos on this drive.";
+        if ((driveKey() != null || folderPath() != null) && !hasMediaAccess()) {
+            return "Stillroom needs access to the photos and videos on this device.";
+        }
         if (sourceError) return "Stillroom couldn’t read this source. Tap Refresh or choose the ad folder again.";
-        if (folderUri() == null && driveKey() == null) return "Choose a folder on this device, a USB drive or an SD card.";
+        if (folderUri() == null && folderPath() == null && driveKey() == null) {
+            return "Choose a folder on this device, a USB drive or an SD card.";
+        }
         if (playlist.isEmpty()) return driveKey() == null
                 ? "No photos or videos found. Add files to the folder, then tap Refresh."
                 : "No indexed photos or videos found. Tap Refresh or choose an ad folder to read it directly.";
@@ -677,7 +973,9 @@ public final class DisplayActivity extends Activity {
         int videos = 0;
         for (DisplaySource.Clip clip : playlist) if (clip.video) videos++;
         int photos = playlist.size() - videos;
-        return photos + (photos == 1 ? " photo" : " photos") + " · " + videos + (videos == 1 ? " video" : " videos");
+        String base = photos + (photos == 1 ? " photo" : " photos") + " · " + videos + (videos == 1 ? " video" : " videos");
+        int selected = selectedClips(playlist).size();
+        return selected < playlist.size() ? base + " · " + selected + " selected" : base;
     }
 
     private void loadPreview(DisplaySource.Clip clip, ImageView view, View placeholder) {
@@ -793,6 +1091,7 @@ public final class DisplayActivity extends Activity {
         List<DisplaySource.Clip> ordered = playbackOrder();
         boolean shuffle = shuffleEnabled();
         int reviewedScan = scanVersion;
+        Set<String> excluded = excludedKeys();
         List<String> filenames = new ArrayList<>(ordered.size());
         for (int i = 0; i < ordered.size(); i++) {
             filenames.add((i + 1) + ".  " + ordered.get(i).name);
@@ -800,38 +1099,93 @@ public final class DisplayActivity extends Activity {
 
         LinearLayout review = column();
         review.setPadding(dp(18), dp(4), dp(18), dp(4));
-        String summary = sourceName() + " · " + mediaCount();
-        if (shuffle) summary += "\nFirst loop shown. Each new loop reshuffles.";
-        TextView source = text(summary, 14, MUTED);
+        TextView source = text("", 14, MUTED);
         source.setPadding(dp(6), 0, dp(6), dp(9));
         review.addView(source, new LinearLayout.LayoutParams(-1, -2));
 
         ListView files = new ListView(this);
         files.setId(View.generateViewId());
-        files.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, filenames));
+        files.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_multiple_choice, filenames));
+        files.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
+        for (int i = 0; i < ordered.size(); i++) {
+            files.setItemChecked(i, !excluded.contains(ordered.get(i).uri.toString()));
+        }
         files.setFocusable(true);
         files.setDividerHeight(dp(1));
         int available = getResources().getConfiguration().screenHeightDp;
         int maxHeight = Math.max(70, Math.min(304, available - 224));
         review.addView(files, new LinearLayout.LayoutParams(-1, dp(Math.min(maxHeight, ordered.size() * 50))));
 
-        TextView help = text("Press Back to exit fullscreen. Press OK or tap to show controls.", 14, MUTED);
+        TextView help = text("Tap items to check or uncheck. Press Back to exit fullscreen.", 14, MUTED);
         help.setPadding(dp(6), dp(10), dp(6), dp(3));
         review.addView(help, new LinearLayout.LayoutParams(-1, -2));
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Review playlist")
                 .setView(review)
+                .setNeutralButton("Unselect all", null)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Start display", (window, which) -> {
                     if (loading || reviewedScan != scanVersion) {
                         notifyUser("The source was refreshed. Review the playlist again before starting.");
                         return;
                     }
-                    startPlayback(ordered, shuffle);
+                    List<DisplaySource.Clip> chosen = new ArrayList<>();
+                    for (int i = 0; i < ordered.size(); i++) {
+                        if (files.isItemChecked(i)) chosen.add(ordered.get(i));
+                    }
+                    if (chosen.isEmpty()) {
+                        notifyUser("Select at least one item to play.");
+                        return;
+                    }
+                    startPlayback(chosen, shuffle);
                 }).show();
-        View start = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+
+        android.widget.Button start = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        android.widget.Button toggleAll = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
         start.setId(View.generateViewId());
         files.setNextFocusDownId(start.getId());
         start.setNextFocusUpId(files.getId());
+
+        Runnable updateReviewState = () -> {
+            int selected = 0;
+            for (int i = 0; i < ordered.size(); i++) {
+                if (files.isItemChecked(i)) selected++;
+            }
+            String summary = sourceName() + " · " + selected + " of " + ordered.size() + " selected";
+            if (shuffle) summary += "\nFirst loop shown. Each new loop reshuffles.";
+            source.setText(summary);
+            start.setEnabled(selected > 0);
+            start.setAlpha(selected > 0 ? 1f : 0.45f);
+            toggleAll.setText(selected < ordered.size() ? "Select all" : "Unselect all");
+        };
+
+        files.setOnItemClickListener((parent, view, position, id) -> {
+            String key = ordered.get(position).uri.toString();
+            if (files.isItemChecked(position)) excluded.remove(key);
+            else excluded.add(key);
+            saveExcluded(excluded);
+            updateReviewState.run();
+        });
+
+        toggleAll.setOnClickListener(v -> {
+            int selected = 0;
+            for (int i = 0; i < ordered.size(); i++) {
+                if (files.isItemChecked(i)) selected++;
+            }
+            boolean checkAll = selected < ordered.size();
+            for (int i = 0; i < ordered.size(); i++) {
+                files.setItemChecked(i, checkAll);
+                String key = ordered.get(i).uri.toString();
+                if (checkAll) excluded.remove(key);
+                else excluded.add(key);
+            }
+            saveExcluded(excluded);
+            updateReviewState.run();
+        });
+
+        dialog.setOnDismissListener(d -> {
+            if (player == null && !isDestroyed()) showSetup();
+        });
+        updateReviewState.run();
     }
 
     private void startPlayback(List<DisplaySource.Clip> ordered, boolean shuffle) {

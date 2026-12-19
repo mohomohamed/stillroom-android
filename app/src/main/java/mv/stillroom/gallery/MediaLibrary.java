@@ -11,6 +11,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
 import android.util.Size;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -104,8 +106,12 @@ final class MediaLibrary {
     }
 
     Bitmap photo(Uri uri, int maxSide) throws IOException {
+        File file = "file".equals(uri.getScheme()) && uri.getPath() != null ? new File(uri.getPath()) : null;
         if (Build.VERSION.SDK_INT >= 28) {
-            return ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri),
+            ImageDecoder.Source sourceObj = file != null
+                    ? ImageDecoder.createSource(file)
+                    : ImageDecoder.createSource(resolver, uri);
+            return ImageDecoder.decodeBitmap(sourceObj,
                     (decoder, info, source) -> {
                         int width = info.getSize().getWidth();
                         int height = info.getSize().getHeight();
@@ -117,7 +123,7 @@ final class MediaLibrary {
         }
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
-        try (InputStream stream = resolver.openInputStream(uri)) {
+        try (InputStream stream = file != null ? new FileInputStream(file) : resolver.openInputStream(uri)) {
             BitmapFactory.decodeStream(stream, null, options);
         }
         options.inSampleSize = 1;
@@ -125,7 +131,7 @@ final class MediaLibrary {
             options.inSampleSize *= 2;
         }
         options.inJustDecodeBounds = false;
-        try (InputStream stream = resolver.openInputStream(uri)) {
+        try (InputStream stream = file != null ? new FileInputStream(file) : resolver.openInputStream(uri)) {
             return BitmapFactory.decodeStream(stream, null, options);
         }
     }

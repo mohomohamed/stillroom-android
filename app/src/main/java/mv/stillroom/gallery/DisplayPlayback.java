@@ -8,6 +8,7 @@ import android.graphics.SurfaceTexture;
 import android.media.MediaPlayer;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -28,6 +29,8 @@ final class DisplayPlayback extends FrameLayout {
         void onExhausted();
     }
 
+    private static final long FADE_MS = 650L;
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService decoder = Executors.newSingleThreadExecutor();
     private final List<DisplaySource.Clip> clips;
@@ -37,11 +40,15 @@ final class DisplayPlayback extends FrameLayout {
     private final boolean mute;
     private final boolean shuffle;
     private final int photoDuration;
-    private final ImageView image;
+    private final ImageView imageA;
+    private final ImageView imageB;
     private final TextureView texture;
     private final Runnable next = () -> step(1);
     private final Runnable stalled = this::failed;
 
+    private ImageView activeImage;
+    private Runnable fadeFrame;
+    private int fadeToken;
     private MediaPlayer player;
     private Surface surface;
     private Future<?> photo;
@@ -71,9 +78,18 @@ final class DisplayPlayback extends FrameLayout {
         texture = new TextureView(context);
         texture.setAlpha(0);
         addView(texture, new LayoutParams(-1, -1));
-        image = new ImageView(context);
-        image.setScaleType(fill ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
-        addView(image, new LayoutParams(-1, -1));
+        ImageView.ScaleType scaleType = fill ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER;
+        imageA = new ImageView(context);
+        imageA.setScaleType(scaleType);
+        imageA.setAlpha(0f);
+        imageA.setVisibility(View.INVISIBLE);
+        addView(imageA, new LayoutParams(-1, -1));
+        imageB = new ImageView(context);
+        imageB.setScaleType(scaleType);
+        imageB.setAlpha(0f);
+        imageB.setVisibility(View.INVISIBLE);
+        addView(imageB, new LayoutParams(-1, -1));
+        activeImage = imageA;
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture target, int width, int height) {
                 if (started && !released && !clipFailed && current().video && player == null) {
@@ -135,6 +151,7 @@ final class DisplayPlayback extends FrameLayout {
     void release() {
         released = true;
         generation++;
+        cancelFade();
         handler.removeCallbacksAndMessages(null);
         if (photo != null) photo.cancel(true);
         decoder.shutdownNow();
@@ -148,6 +165,11 @@ final class DisplayPlayback extends FrameLayout {
     private void setClip() {
         handler.removeCallbacks(next);
         handler.removeCallbacks(stalled);
+        cancelFade();
+        ImageView standby = activeImage == imageA ? imageB : imageA;
+        standby.setImageDrawable(null);
+        standby.setAlpha(0f);
+        standby.setVisibility(View.INVISIBLE);
         if (photo != null) photo.cancel(true);
         releaseVideo();
         generation++;
@@ -160,7 +182,7 @@ final class DisplayPlayback extends FrameLayout {
             if (texture.isAvailable()) prepareVideo(texture.getSurfaceTexture());
             if (running) handler.postDelayed(stalled, 15_000);
         } else {
-            if (image.getDrawable() == null) texture.setAlpha(0);
+            if (activeImage.getDrawable() == null) texture.setAlpha(0);
             loadPhoto(clip, generation);
         }
     }
@@ -185,12 +207,63 @@ final class DisplayPlayback extends FrameLayout {
                 }
                 failures = 0;
                 photoReady = true;
-                texture.setAlpha(0);
-                image.setImageBitmap(bitmap);
-                image.setVisibility(View.VISIBLE);
+                ImageView incoming = activeImage == imageA ? imageB : imageA;
+                View outgoing = texture.getAlpha() > 0f ? texture
+                        : (activeImage.getDrawable() != null ? activeImage : null);
+                incoming.setImageBitmap(bitmap);
+                animateFade(incoming, outgoing, () -> {
+                    if (outgoing instanceof ImageView) {
+                        ImageView old = (ImageView) outgoing;
+                        old.setImageDrawable(null);
+                        old.setVisibility(View.INVISIBLE);
+                    } else if (outgoing == texture) {
+                        texture.setAlpha(0f);
+                    }
+                    activeImage = incoming;
+                });
                 scheduleNext();
             });
         });
+    }
+
+    private void cancelFade() {
+        fadeToken++;
+        if (fadeFrame != null) {
+            removeCallbacks(fadeFrame);
+            fadeFrame = null;
+        }
+    }
+
+    private void animateFade(View incoming, View outgoing, Runnable onDone) {
+        cancelFade();
+        int token = ++fadeToken;
+        long start = SystemClock.uptimeMillis();
+        incoming.bringToFront();
+        incoming.setAlpha(0f);
+        incoming.setVisibility(View.VISIBLE);
+        if (outgoing == null || outgoing == incoming) {
+            // Keep first frame crisp or fade smoothly from black.
+        }
+        fadeFrame = new Runnable() {
+            @Override public void run() {
+                if (released || token != fadeToken) return;
+                float t = Math.min(1f, (SystemClock.uptimeMillis() - start) / (float) FADE_MS);
+                float ease = t * t * (3f - 2f * t);
+                incoming.setAlpha(ease);
+                if (outgoing != null && outgoing != incoming) {
+                    outgoing.setAlpha(1f - ease * ease);
+                }
+                if (t < 1f) {
+                    postOnAnimation(this);
+                } else {
+                    fadeFrame = null;
+                    incoming.setAlpha(1f);
+                    if (outgoing != null && outgoing != incoming) outgoing.setAlpha(0f);
+                    if (onDone != null) onDone.run();
+                }
+            }
+        };
+        postOnAnimation(fadeFrame);
     }
 
     private void scheduleNext() {
@@ -205,7 +278,12 @@ final class DisplayPlayback extends FrameLayout {
         surface = new Surface(target);
         try {
             pending.setSurface(surface);
-            pending.setDataSource(getContext(), current().uri);
+            android.net.Uri clipUri = current().uri;
+            if ("file".equals(clipUri.getScheme()) && clipUri.getPath() != null) {
+                pending.setDataSource(clipUri.getPath());
+            } else {
+                pending.setDataSource(getContext(), clipUri);
+            }
             pending.setLooping(clips.size() == 1);
             pending.setVolume(mute ? 0f : 1f, mute ? 0f : 1f);
             pending.setOnVideoSizeChangedListener((engine, width, height) -> {
@@ -226,9 +304,12 @@ final class DisplayPlayback extends FrameLayout {
                 if (player == engine && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
                     failures = 0;
                     handler.removeCallbacks(stalled);
-                    texture.setAlpha(1);
-                    image.setImageDrawable(null);
-                    image.setVisibility(View.INVISIBLE);
+                    View outgoing = activeImage.getDrawable() != null ? activeImage : null;
+                    animateFade(texture, outgoing, () -> {
+                        activeImage.setImageDrawable(null);
+                        activeImage.setVisibility(View.INVISIBLE);
+                        activeImage.setAlpha(0f);
+                    });
                 }
                 return false;
             });

@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.webkit.MimeTypeMap;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -83,5 +84,90 @@ final class DisplaySource {
             // Some providers support listing a tree without returning its display name.
         }
         return "Selected folder";
+    }
+
+    static String mediaMime(String name) {
+        if (name == null) return null;
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot == name.length() - 1) return null;
+        String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+        String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        if (mime != null && (mime.startsWith("image/") || mime.startsWith("video/"))) return mime;
+        switch (ext) {
+            case "jpg":
+            case "jpeg":
+                return "image/jpeg";
+            case "png":
+                return "image/png";
+            case "webp":
+                return "image/webp";
+            case "gif":
+                return "image/gif";
+            case "bmp":
+                return "image/bmp";
+            case "heic":
+            case "heif":
+                return "image/" + ext;
+            case "mp4":
+            case "m4v":
+                return "video/mp4";
+            case "mkv":
+                return "video/x-matroska";
+            case "webm":
+                return "video/webm";
+            case "mov":
+                return "video/quicktime";
+            case "avi":
+                return "video/x-msvideo";
+            case "3gp":
+                return "video/3gpp";
+            case "ts":
+                return "video/mp2t";
+            default:
+                return null;
+        }
+    }
+
+    static List<Clip> readDirectory(File root) {
+        List<Clip> clips = new ArrayList<>();
+        if (root == null || !root.isDirectory()) return clips;
+        Set<String> visited = new HashSet<>();
+        ArrayDeque<File> folders = new ArrayDeque<>();
+        folders.add(root);
+        while (!folders.isEmpty() && !Thread.currentThread().isInterrupted()) {
+            File dir = folders.removeFirst();
+            String key;
+            try {
+                key = dir.getCanonicalPath();
+            } catch (IOException error) {
+                key = dir.getAbsolutePath();
+            }
+            if (!visited.add(key)) continue;
+            File[] children = dir.listFiles();
+            if (children == null) continue;
+            for (File child : children) {
+                if (Thread.currentThread().isInterrupted()) return clips;
+                String name = child.getName();
+                if (name.startsWith(".")) continue;
+                if (child.isDirectory()) {
+                    folders.addLast(child);
+                } else if (child.isFile()) {
+                    String mime = mediaMime(name);
+                    if (mime == null) continue;
+                    clips.add(new Clip(Uri.fromFile(child), name, mime.startsWith("video/"), child.lastModified()));
+                }
+            }
+        }
+        return clips;
+    }
+
+    static int[] countDirectoryMedia(File root) {
+        int photos = 0;
+        int videos = 0;
+        for (Clip clip : readDirectory(root)) {
+            if (clip.video) videos++;
+            else photos++;
+        }
+        return new int[]{photos, videos};
     }
 }
