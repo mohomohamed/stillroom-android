@@ -127,6 +127,7 @@ public final class DisplayActivity extends Activity {
         preferences = getSharedPreferences("display", MODE_PRIVATE);
         storage = new DisplayStorage(this);
         autoStartPending = preferences.getBoolean("autoStart", false);
+        applyOrientation();
         getWindow().setStatusBarColor(BASE);
         getWindow().setNavigationBarColor(BASE);
         if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
@@ -288,7 +289,7 @@ public final class DisplayActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         LinearLayout list = column();
         scroll.addView(list, new ScrollView.LayoutParams(-1, -2));
-        container.addView(scroll, new LinearLayout.LayoutParams(-1, dp(340)));
+        container.addView(scroll, new LinearLayout.LayoutParams(-1, dialogListHeight(0.45f, 220, 560)));
 
         final AlertDialog[] holder = new AlertDialog[1];
         if (!folders.isEmpty()) {
@@ -351,7 +352,7 @@ public final class DisplayActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         LinearLayout list = column();
         scroll.addView(list, new ScrollView.LayoutParams(-1, -2));
-        container.addView(scroll, new LinearLayout.LayoutParams(-1, dp(300)));
+        container.addView(scroll, new LinearLayout.LayoutParams(-1, dialogListHeight(0.40f, 200, 500)));
 
         final File[] currentDir = {startDir};
         final AlertDialog[] holder = new AlertDialog[1];
@@ -784,14 +785,18 @@ public final class DisplayActivity extends Activity {
         root.setBackgroundColor(BASE);
         root.addView(setupScroll, new FrameLayout.LayoutParams(-1, -1));
         boolean tv = getSystemService(UiModeManager.class).getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
-        int width = getResources().getConfiguration().screenWidthDp;
-        int gutter = tv ? 46 : 22;
-        boolean wide = width >= 680;
+        Configuration config = getResources().getConfiguration();
+        int width = config.screenWidthDp;
+        int height = config.screenHeightDp;
+        boolean portrait = height > width;
+        boolean wide = !portrait && width >= 680;
+        int gutter = tv ? 46 : (portrait && width >= 600 ? 32 : 22);
         LinearLayout page = column();
         setupScroll.addView(page, new ScrollView.LayoutParams(-1, -2));
         LinearLayout content = column();
         content.setPadding(dp(gutter), dp(tv ? 24 : 12), dp(gutter), dp(24));
-        LinearLayout.LayoutParams body = new LinearLayout.LayoutParams(width >= 1140 ? dp(1140) : -1, -2);
+        int maxBody = portrait ? (width >= 820 ? dp(780) : -1) : (width >= 1140 ? dp(1140) : -1);
+        LinearLayout.LayoutParams body = new LinearLayout.LayoutParams(maxBody, -2);
         body.gravity = Gravity.CENTER_HORIZONTAL;
         page.addView(content, body);
         content.addView(header());
@@ -810,7 +815,7 @@ public final class DisplayActivity extends Activity {
         LinearLayout deck = wide ? row() : column();
         deck.setGravity(Gravity.TOP);
         content.addView(deck, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout overview = sourcePanel(wide, tv);
+        LinearLayout overview = sourcePanel(wide, portrait, tv, height);
         LinearLayout configuration = playbackPanel(tv);
         if (wide) {
             deck.addView(overview, new LinearLayout.LayoutParams(0, -2, 1));
@@ -820,7 +825,7 @@ public final class DisplayActivity extends Activity {
         } else {
             deck.addView(overview, new LinearLayout.LayoutParams(-1, -2));
             LinearLayout.LayoutParams lower = new LinearLayout.LayoutParams(-1, -2);
-            lower.topMargin = dp(14);
+            lower.topMargin = dp(portrait ? 18 : 14);
             deck.addView(configuration, lower);
         }
         TextView copyright = text(getString(R.string.copyright), 12, MUTED);
@@ -868,7 +873,7 @@ public final class DisplayActivity extends Activity {
         return header;
     }
 
-    private LinearLayout sourcePanel(boolean wide, boolean tv) {
+    private LinearLayout sourcePanel(boolean wide, boolean portrait, boolean tv, int screenHeightDp) {
         LinearLayout panel = column();
         panel.setPadding(dp(16), dp(16), dp(16), dp(16));
         panel.setBackground(surface(PANEL, 24, BORDER));
@@ -888,7 +893,10 @@ public final class DisplayActivity extends Activity {
                 ? (playlist.isEmpty() ? null : playlist.get(0))
                 : activeClips.get(0);
         if (previewClip != null && !previewClip.video) loadPreview(previewClip, photo, monitor);
-        panel.addView(preview, new LinearLayout.LayoutParams(-1, dp(wide ? 176 : 144)));
+        int previewHeight = portrait
+                ? Math.max(dp(240), Math.min(dp(520), Math.round(dp(screenHeightDp) * 0.30f)))
+                : dp(wide ? 176 : 144);
+        panel.addView(preview, new LinearLayout.LayoutParams(-1, previewHeight));
 
         LinearLayout info = column();
         info.setPadding(0, dp(15), 0, dp(11));
@@ -989,7 +997,7 @@ public final class DisplayActivity extends Activity {
         previewing = previewWork.submit(() -> {
             Bitmap bitmap;
             try {
-                bitmap = new MediaLibrary(this).photo(clip.uri, 650);
+                bitmap = new MediaLibrary(this).photo(clip.uri, 960);
             } catch (IOException | RuntimeException error) {
                 return;
             }
@@ -1036,7 +1044,22 @@ public final class DisplayActivity extends Activity {
     private void addPreference(LinearLayout panel, String label, String key, String[] options) {
         int current = preferences.getInt(key, 0);
         setting(panel, label, options[current], () ->
-                choose(label, options, current, result -> preferences.edit().putInt(key, result).apply()));
+                choose(label, options, current, result -> {
+                    preferences.edit().putInt(key, result).apply();
+                    if ("orientation".equals(key)) applyOrientation();
+                }));
+    }
+
+    private void applyOrientation() {
+        int orientation = preferences.getInt("orientation", 0);
+        if (orientation == 1) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        else if (orientation == 2) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        else setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+    }
+
+    private int dialogListHeight(float fraction, int minDp, int maxDp) {
+        int px = Math.round(getResources().getDisplayMetrics().heightPixels * fraction);
+        return Math.max(dp(minDp), Math.min(dp(maxDp), px));
     }
 
     private void togglePreference(LinearLayout panel, String label, String key) {
@@ -1112,8 +1135,10 @@ public final class DisplayActivity extends Activity {
         }
         files.setFocusable(true);
         files.setDividerHeight(dp(1));
-        int available = getResources().getConfiguration().screenHeightDp;
-        int maxHeight = Math.max(70, Math.min(304, available - 224));
+        Configuration reviewConfig = getResources().getConfiguration();
+        boolean portraitReview = reviewConfig.screenHeightDp > reviewConfig.screenWidthDp;
+        int available = reviewConfig.screenHeightDp;
+        int maxHeight = Math.max(70, Math.min(portraitReview ? 560 : 320, available - 224));
         review.addView(files, new LinearLayout.LayoutParams(-1, dp(Math.min(maxHeight, ordered.size() * 50))));
 
         TextView help = text("Tap items to check or uncheck. Press Back to exit fullscreen.", 14, MUTED);
@@ -1190,9 +1215,7 @@ public final class DisplayActivity extends Activity {
 
     private void startPlayback(List<DisplaySource.Clip> ordered, boolean shuffle) {
         if (ordered.isEmpty() || player != null) return;
-        int orientation = preferences.getInt("orientation", 0);
-        if (orientation == 1) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-        else if (orientation == 2) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        applyOrientation();
 
         if (setupScroll != null) setupScrollY = setupScroll.getScrollY();
         setupScroll = null;
@@ -1276,7 +1299,7 @@ public final class DisplayActivity extends Activity {
         controls = null;
         handler.removeCallbacks(hideControls);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        applyOrientation();
         immersive(false);
         showSetup();
         if (message != null) notifyUser(message);
