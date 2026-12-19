@@ -4,7 +4,7 @@ Stillroom is an open-source Android app for running digital signage offline. Loo
 
 ## Install on your display
 
-1. Download the `Stillroom-*.apk` asset from [GitHub Releases](https://github.com/mohomohamed/stillroom-android/releases).
+1. Download [Stillroom-1.3.3.apk](https://github.com/mohomohamed/stillroom-android/releases/download/v1.3.3-preview/Stillroom-1.3.3.apk) (or browse [GitHub Releases](https://github.com/mohomohamed/stillroom-android/releases)).
 2. Copy the APK to the display and open it with the device file manager. If Android asks, allow that file manager to install the APK, subject to your device administrator’s policy.
 3. Open **Stillroom** from the app launcher.
 

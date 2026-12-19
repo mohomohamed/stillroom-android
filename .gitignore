@@ -7,6 +7,7 @@ local.properties
 *.keystore
 *.p12
 *.apk
+!/Stillroom-*.apk
 *.aab
 *.idsig
 .env
